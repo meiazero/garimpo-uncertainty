@@ -3,42 +3,44 @@ name: CI
 on:
   push:
     branches: [main]
-  pull_request:
+  # Also a pull request onto another branch: each merge needs its own green run.
+  pull_request: # crosgha: ignore[broad-trigger]
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      # ruff alone, at the version requirements.txt pins, without torch.
-      - run: pip install "$(grep '^ruff==' requirements.txt)"
-      - run: ruff format --check .
-      - run: ruff check .
-
+  # One job: lint takes seconds and would repeat the setup.
   test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Skips the merge of a pull request that had all of `main`: the merge commit has the same
+    # files (the same tree) as the last commit of the branch, which the pull request checked.
+    if: >-
+      ${{ github.event_name == 'pull_request' || github.event.head_commit.committer.username != 'web-flow' || !startsWith(github.event.head_commit.message, 'Merge pull request #') || !contains(join(github.event.commits.*.tree_id), format('{0},{0}', github.event.head_commit.tree_id)) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      # torch and its CUDA wheels fill most of the runner's disk.
-      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           submodules: recursive
-      # Colab's Python, so the suite runs on the versions the experiment runs on.
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          # Colab's Python, so the suite runs on the versions the experiment runs on.
           python-version: "3.13"
-          cache: pip
-          cache-dependency-path: requirements.txt
-      # torch's pin names its CUDA build, which PyTorch's index serves, not PyPI.
-      - run: pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu130
-      - run: pytest -q
+          enable-cache: false # torch for CPU downloads in seconds
+      # The lockfile's torch brings CUDA libraries, which a runner without a GPU never uses. The CPU
+      # build of the same version replaces them. Every other package comes from the lockfile.
+      - name: Install the packages, with torch for CPU
+        run: | # crosgha: ignore[unpinned-package] torch.txt has the locked versions
+          uv export --locked --no-hashes --quiet > "${RUNNER_TEMP}/locked.txt"
+          mapfile -t gpu < <(grep -oE '^(torch|torchvision|triton|cuda-[a-z0-9-]+|nvidia-[a-z0-9-]+)\b' "${RUNNER_TEMP}/locked.txt" | sort -u)
+          uv sync --locked "${gpu[@]/#/--no-install-package=}"
+          sed -nE 's/^((torch|torchvision)==[0-9.]+)\+cu.*/\1/p' "${RUNNER_TEMP}/locked.txt" > "${RUNNER_TEMP}/torch.txt"
+          uv pip install --no-sources --torch-backend cpu -r "${RUNNER_TEMP}/torch.txt"
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync pytest -q
